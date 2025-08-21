@@ -1,0 +1,653 @@
+---
+title: "Workshop scRNAseq - PSL Qlife"
+editor: source
+  markdown: 
+    wrap: 72
+date: 04/01/2025
+date-format: "MMM D, YYYY"
+format:
+  html:
+    theme: default
+    css: style.css
+    toc: true
+    toc-location: left
+    toc-depth: 2
+    toc-title: "Contents"
+    fontsize: 1em
+    linestretch: 1.5
+    code-fold: false
+    self-contained: true
+    df-print: kable
+execute:
+  eval: true
+---
+
+# Introdution
+
+**Objectives** : In this practical session, you will learn :
+
+-   how to clean single cells data and extract high quality cells
+-   identify sub-populations of cells
+
+We will be using the R packages Seurat (https://satijalab.org/seurat/).
+
+## Contributors {.unnumbered}
+
+This workshop has been prepared by Lorette Noiret, Nathalie Lehmann, Syrine Bouallegue and Fanny Xie.
+
+The course material is adapted from the Cancéropole MOOC scRNAseq prepared by Lorette Noiret (Sorbonne Université), Nathalie Lehmann (Institut Pasteur) and Marine Aglave (Institut Gustave Roussy) and from SinCellTE2024.
+
+## Data
+
+We will analyze the data from: "p53 drives a transcriptional program that elicits a non-cell-autonomous response and alters cell state in vivo" by S.M. Moyer, et al. PNAS 2020. (https://doi.org/10.1073/pnas.2008474117).
+
+The samples were generated using Chromium from 10X Genomics, the quality control of the reads did not reveal anything unusual, and the alignment was performed using CellRanger (version 6.0.2).
+
+## To go further
+
+-   To go further with the same dataset : <https://moodle.france-bioinformatique.fr/course/view.php?id=27>
+
+# Setting seed and loading R packages
+
+```{r}
+# fix the random seed for reproducibility of the results
+the.seed <-42
+set.seed(the.seed)
+
+suppressPackageStartupMessages(library(Seurat))
+suppressPackageStartupMessages(library(dplyr))
+suppressPackageStartupMessages(library(ggplot2))
+suppressPackageStartupMessages(library(SingleCellExperiment))
+suppressPackageStartupMessages(library(scDblFinder))
+```
+
+# Import data and create Seurat object
+
+Single-cell RNA-seq data are presented in a matrix, where each row represents a gene and each column represents a single cell with a raw count (UMI). We first load the matrix then create a "Seurat object", the data structure suitable to work with Seurat.
+
+## Import the count matrix
+
+```{r}
+# path where data are saved :TO MODIFY
+input.dir <- "data/"
+
+sample.name <- "SC26_FMTG"
+species <- "mouse"
+list.files(input.dir)
+```
+
+Your data directory should contains 3 files. The `matrix.mtx` file contains the UMI counts, `features.tsv` (or genes.tsv) contains the gene annotation and the last file the barcodes.
+
+The extension `.gz` means that the files are compressed.
+
+```{r}
+#load the data (in the sparse format)
+scmat <- Read10X(paste0(input.dir,sample.name))
+# sparse matrix
+class(scmat)
+# dimension of the data
+print(dim(scmat))
+# extract some data from matrix
+scmat[1:5,1:4]
+
+```
+
+A "dgCMatrix" is an efficient way to store an array with a lot of zeros in a computer (sparse matrix).
+
+We have 32,285 genes (rows) and 2,276,173 "barcodes" (columns).
+
+## Knee plot
+
+The first quality check (QC) is to look at the shape of the "knee plot", which show you the number of UMI in droplets.In this plot, cells are ordered by the number of UMI counts associated to them (shown on the x-axis), and the fraction of droplets with at least that number of cells is shown on the y-axis.
+
+This plot will helps you : - to visualize the number of cells and empty droplets : empty droplet does not contain a cell but will still contain “ambient” RNA - to spot some issues : - low number of barcodes detected : data undersequenced - low max number of UMI : possible issue with the lysis step
+
+```{r}
+# create a dataframe
+nb_umi_by_barcode <- data.frame(nb_umi = Matrix::colSums(scmat), barcodes = colnames(scmat))
+# order the cells by nb_umi and add the column "num_barcode" to the dataframe
+nb_umi_by_barcode <- nb_umi_by_barcode %>% arrange(desc(nb_umi)) %>% dplyr::mutate(num_barcode = seq.int(ncol(scmat)))
+
+## Draw kneeplot
+ggplot(nb_umi_by_barcode, aes(y = nb_umi, x = num_barcode)) +
+  geom_point() + ggtitle(paste0("Kneeplot of ", sample.name)) + 
+  theme(legend.title = element_blank()) +
+  scale_y_log10(name = "Number of UMI per droplet (log scale)") + 
+  scale_x_log10(name = "Droplet rank (log scale)") +
+  expand_limits(x = 0, y = 0) +
+  guides(colour = guide_legend(override.aes = list(linetype = c(0, 0), shape = c(16, 16))))
+
+
+```
+
+## Create a Seurat object
+
+To work with Seurat, you need to create a Seurat Object. While creating the Seurat object, we can perform a first filtering.We exclude - barcodes that contain less than 200 genes (empty droplets, undersequenced cells or debris) - genes that are expressed in less than 5 cells.
+
+```{r}
+sobj <- CreateSeuratObject(counts = scmat, 
+                           min.cells = 5, 
+                           min.features = 200,
+                           project = sample.name)
+# Classe de l'objet seurat
+class(sobj)
+
+# Barcodes names 
+head(colnames(sobj))
+# number of barcodes 
+ncol(sobj)
+# features names (genes) 
+head(rownames(sobj))
+# number of features (genes) 
+nrow(sobj)#
+# Affichage de l'objet seurat
+sobj
+
+
+```
+
+Q: what are the number of genes and barcodes after this first filtering. Do you find it surprising ?
+
+Now that we created the Seurat object, we do not need `scmat` anymore. We remove it to free space.
+
+```{r}
+# Cleaning memory
+rm(nb_umi_by_barcode, scmat)
+invisible(gc())
+
+```
+
+## Working with Seurat object
+
+In Seurat, data are organised in different compartments (called layers), which contains them-selves several compartments, which can them-selves contain sub compartments...
+
+In particular : - `assays` contains raw and normalized expression, variable genes from different normalization methods and/or from multiple modalities (scRNAseq, ATAC-seq...)\
+- `meta.data` : contains general results regarding your data, e.g. the total number of UMI expressed...\
+- `reductions`: contains PCA components or clustering results
+
+You navigate this hierachy through : - a succession a `@` and `$` signs... - "shortcuts" : the double-bracket `[[]]` symbols can be used as efficient accessor function. - specialized method
+
+Open the object by doubling clicking on sobj in the Environment panel. Explore the structure, which layers are filled ? \### Extract meta-data
+
+```{r}
+#full path :
+sobj@assays$RNA@meta.data
+
+#skip 
+sobj@meta.data[1:10,]
+#shortcut to access metadata
+sobj[[]][1:10,]
+#shortcut to access the columns nCount_RNA in the metadata
+sobj$nCount_RNA[1:10]
+```
+
+### Extract expression
+
+In the sub-layers associated with the assay RNA, you can store:\
+- `counts` : raw UMI (the data we imported)\
+- `data` : filtered/normalized counting matrix\
+- `scale.data` : normalized and scaled data (usually for PCA analyses)\
+- `var.features`: contains a list of genes genes that contribute strongly to cell-to-cell variation (see section on highly variable genes).
+
+At the moment, we only have the raw UMI (`counts`), the other slots will be filled as we perform the analyses. Here we extract the expression of first 10 rows and 4 columns of the raw count matrix.
+
+```{r}
+# access the raw counts matrix from the RNA assay (full path)
+sobj@assays$RNA@layers$counts[1:10,1:4]
+# shortcut to access the slots in the RNA assay
+sobj[["RNA"]]$counts[1:10,1:4]
+# method to do the same thing
+LayerData(sobj, assay = "RNA", layer = "count")[1:10,1:4]
+```
+
+# Basic pre-processing
+
+-   Filter out *low quality* cells: undersequenced cells, debris (broken cells or floating pieces of RNA) and doublets/multiplets (several cells in one droplets)
+-   Normalize the UMI expression to reduce the sequencing biais (some cells are less sequenced than others).
+
+## Remove low quality cells
+
+The are a few metrics commonly used to filter out low quality cells :
+
+-   the number of unique genes detected in each cell
+    -   cells with low gene count : helps to remove empty droplets, debris and undersequenced cells.
+    -   cells with high gene count : these cells are more likely to be cell homotypic doublets or multiplets. The number of multiplets expected in your sample is directly linked with the number of cells you loaded in the machine. The more cells you loaded, the higher the chance is to have 2 or more cells in one droplet.
+-   the total number of UMI detected within a cell
+    -   the total number of UMI and the number of genes are highly correlated. Looking at the scatter plot between these two variables helps you detect atypical cells.
+-   the percentage of reads that map to the mitochondrial genome
+    -   low-quality / dying cells often exhibit extensive mitochondrial contamination
+
+Seurat allows you to easily explore these QC metrics and filter out cells.
+
+```{r}
+# 
+summary(sobj$nFeature_RNA)
+hist( sobj$nFeature_RNA,
+     breaks = 200,
+     xlab = "n genes",
+     main = "Number of genes detected / cell"
+     )
+#violin plot + horizontal line to help set threshold
+VlnPlot(sobj, features = c("nFeature_RNA"),alpha = 0.1)+ geom_hline(yintercept = c(800,6000))
+```
+
+```{r}
+summary(sobj$nCount_RNA)
+#violin plot + horizontal line to help set threshold
+VlnPlot(sobj, features = c("nCount_RNA"),alpha=0.1)+ geom_hline(yintercept = c(1800,50000))
+# in a log scale
+VlnPlot(sobj, features = c("nCount_RNA"),log=TRUE,alpha=0.1)+ geom_hline(yintercept = c(1800,50000),log=TRUE)
+```
+
+```{r}
+FeatureScatter(sobj, feature1 = "nCount_RNA", feature2 = "nFeature_RNA",pt.size =0.1)
+```
+
+Your aim while looking at these graphs is to define the thresholds/cutoffs that you will apply to filter cells out. To do so, try to identify the cells that behave differently from the main population.
+
+```{r}
+# DEFINE THE CUTOFF VALUES FOR EACH VARIABLE AND VISUALIZE THE RESULTS.
+minGene    = 200  # value often use in practive, but can be adapted to your data
+minUMI     = 1000 # value often use in practive, but can be adapted to your data
+```
+
+Filter out unwanted cells
+
+```{r}
+# we create a new seurat object containing the filtred cells
+sobj_filtrd <- subset(sobj, subset = 
+                        nFeature_RNA > minGene 
+                        & nCount_RNA > minUMI  
+                        )
+VlnPlot(sobj_filtrd, features = c("nFeature_RNA", "nCount_RNA"), ncol = 2)
+```
+
+On of the most difficult parts of single cells pre-processing is to decide the threshold to define low and high quality cells. This step is not well defined yet. Some consider would consider the thresholds indicated by the horizontal lines. While other prefer to avoid stringent thresholds and keep the barcodes expressing more than 200 genes and more than 1000 UMI. They do not set a limit on the maximum number of genes or UMI per cell, and use automated approaches (scDblFinder, see below). In practice you may try different thresholds, perform the analyses all the way through to decide.
+
+## Percentage of mitochondrial genes
+
+To calculate the percentage of mitochondrial genes expressed in a cell, you must first provide a list of mitochondrial genes.
+
+```{r}
+if(species == "human"){
+  # Les noms des ARN mitochondriaux commencent par "MT-"
+  mito_patern <- "^MT-"
+}else if (species == "mouse"){
+  # Les noms des ARN mitochondriaux commencent par "mt-"
+  mito_patern <- "^mt-"
+}
+```
+
+We then use the `PercentageFeatureSet` function, which calculates the percentage of counts originating from a set of features.
+
+```{r}
+# Mito
+sobj_filtrd$percent_mt <- PercentageFeatureSet(sobj_filtrd, pattern = mito_patern)
+summary(sobj_filtrd$percent_mt)
+
+```
+
+```{r, warning = FALSE}
+# Violinplot
+VlnPlot(sobj_filtrd, features = c("percent_mt"))
+# Histogrammes
+qplot(sobj_filtrd$percent_mt, geom = "histogram", bins = 100, main = "percent_mt", xlab = "percent_mt") 
+```
+
+**Question** : what do you think about the data quality ?
+
+Filter out unwanted cells
+
+```{r}
+maxpct_mt  = 20
+# we create a new seurat object containing the filtred cells
+sobj_filtrd <- subset(sobj_filtrd, subset =  percent_mt < maxpct_mt)
+VlnPlot(sobj_filtrd, features = c("nFeature_RNA", "nCount_RNA"), ncol = 2)
+```
+
+**Question** : Overall, how many barcodes were removed ? Are you satisfied with the filters performed ? Feel free to try to adjust the filters.
+
+## Automatic identification of doublets/multiplets
+
+To automatically identify doublets. You can use a package such as `scDblFinder`.
+
+```{r}
+# convert seurat object to a SingleCellExperiment object
+sceobj <- as.SingleCellExperiment(sobj_filtrd)
+# Plus d'information sur les objets SingleCellExperiment ici: https://www.bioconductor.org/packages/devel/bioc/vignettes/SingleCellExperiment/inst/doc/intro.html
+# Prédiction
+doublet_res <- scDblFinder(sceobj)
+
+# Save the results in a seurat object
+sobj_filtrd$doublets.class <- doublet_res$scDblFinder.class
+
+#  % of doublets 
+table(sobj_filtrd$doublets.class)
+```
+
+```{r}
+sobj_filtrd <- subset(sobj_filtrd, subset = doublets.class == "singlet")
+VlnPlot(sobj_filtrd, features = c("nFeature_RNA", "nCount_RNA"), ncol = 2)
+
+```
+
+Be aware: the algorithm for automatic doublet detection can identify valid mixed-lineage and transitional cell states as doublets. In particular, dividing cells (phase G2M of the cell cycle) may be falsely identified as doublets. If you have list of genes specific to each phase of the cycle, you can calculate a cell cycle phase scores with the function `CellCycleScoring`, and check that the doublets identified are not all the G2M cells.
+
+Once you are happy with your cutoff, you can delete your first objects.
+
+```{r}
+rm(sobj,sceobj,doublet_res)
+invisible(gc())
+```
+
+## Normalize the expression in cells
+
+As we noticed in the previous graphs, the cells do not have the same number of total UMIs. This may be due biological differences (some cells express less RNA than other) but is likely to be the result of cell-specific sequencing bias (some cells have been less sequenced than other). The normalization step aims to correct for this bias.
+
+We are going to apply a *global scaling method*, which supposes that all cells have about the same RNA content. The *LogNormalize* method normalizes the expression measurements for each cell by the total expression, multiplies this by a scale factor (here the median total UMI per cell), and log-transforms the result.
+
+```{r}
+sobj_filtrd <- NormalizeData(sobj_filtrd, normalization.method = "LogNormalize", 
+                               scale.factor = median(sobj_filtrd$nCount_RNA))
+```
+
+The resulting data are stored in the `data` slot of the RNA assay.
+
+Once you have pre-processed your data, you are ready for further analyses (e.g. identify sub-populations of cells, pseudo-time analyses).
+
+Alternative : instead of you `NormalizeData`, you can use `SCTransform`. This approach is based on Pearson residuals from negative binomial regression. The results will then be stored in a separate layer called `SCT`.
+
+# Identify cell populations
+
+In this section, we will analyse further the data and try to identify sub-populations of cells. The objective is to create clusters of cells, i.e to make groups of cells that share similar expression profile.
+
+The mains steps are as follow :\
+- Select a subset of genes to perfom the downstream analyses: highly variable genes\
+- Perform a dimension reduction (PCA)\
+- Cluster the cells
+
+Important : if you used SCTransform (instead of the log-normalization), the steps selection of highly variables genes and scaling are not necessary. The SCTransform command replaces NormalizeData(), ScaleData(), and FindVariableFeatures().
+
+## Select highly variables (hvg) {#hvg}
+
+The downstream analyses (dimension reduction and then clustering) will be performed on the subset of genes. The aims is to exclude genes with minor biological relevance and decrease the computational load.
+
+```{r,warning=FALSE}
+# Find Variable Genes (usually between 500 to 3000): 
+sobj_filtrd <- FindVariableFeatures(sobj_filtrd, selection.method = "vst", 
+                                      nfeatures = 2000,verbose = FALSE)
+
+# Identify the 10 most highly variable genes
+top10 <- head(VariableFeatures(sobj_filtrd), 10)
+
+# you can also access the complete list using : 
+list_hvg = sobj_filtrd@assays$RNA@meta.data$var.features
+# Filter out NA values
+list_hvg <- list_hvg[!is.na(list_hvg)]
+
+```
+
+## Dimension Reduction with PCA
+
+Before performing PCA, we scale the data.
+
+### Scaling
+
+Expression of each gene is scaled (centered around its mean with a unit standard deviation). This step gives equal weight to all genes while performing the in the dimension reduction, and insures that the most expressed genes do not dominate.
+
+```{r}
+sobj_filtrd <- ScaleData(sobj_filtrd)
+```
+
+By default, scaling is only performed on the variable genes.
+
+Since Seurat version 3, you can perform the normalization, selection of highly variable genes and scaling in a single step with the function `sctransform`. This approach use regularized negative binomial regression to normalize UMI count data.
+
+### PCA
+
+Even though, the gene selection step reduces the data considerably, there is a further need to reduce dimension to keep the most important variability in the data.There are several methods for dimension reduction, the most commonly used is PCA, but you can also check ICA or more single-cell specific methods that tries to cope with over-dispersion of the data such as ZIFA and pCMF.
+
+```{r}
+sobj_filtrd <- RunPCA(sobj_filtrd, features = VariableFeatures(object = sobj_filtrd))
+```
+
+Exercice: Seurat object manipulation. Open your Seurat object again and notice which fields have changed. - Extract the normalize data (counting matrix) - Extract the scaled data (counting matrix) - Extract the highly variable gene - Extract the first 2 PC components
+
+```{r,warning=FALSE}
+
+
+```
+
+#### Explore the PCA results
+
+It is worth analyzing the genes that contribute the most to each axes. It may help you to identify genes whose expression decrease/increase together. The `DimHeatmap` function in Seurat helps you to visualize the genes that are driving the components and allows to get some insight about the heterogeneity of the data.
+
+```{r}
+# Examine and visualize PCA results :
+print(sobj_filtrd[["pca"]], dims = 1:5, nfeatures = 5)
+VizDimLoadings(sobj_filtrd, dims = 3, reduction = "pca")
+# Plot expression of gene driving principal component 
+DimHeatmap(sobj_filtrd, dims = 1:5)
+```
+
+#### Choose the number of axes
+
+After PCA, you need to decide how many components you want to keep for the clustering. Using too few PCs might merge distinct populations, while too many PCs could introduce noise and spurious clusters. In practice, keep between 10-50 (up to 100) principal components.
+
+An elbow plot show you the inertia associated with each axe (how much of the data variation is captured by each PC axe). It helps determine the "elbow point," where the percentage of explained variance by each successive PC begins to level off. PCs before this point contribute significantly to the variability in the data, while PCs after this point likely represent noise.
+
+```{r}
+DimPlot(sobj_filtrd, reduction = "pca")
+ElbowPlot(sobj_filtrd,ndims = 50)
+```
+
+There is "elbow" is at 7-8 components, two other small breaks around 20. The inertia stabilizes around 30 components. So what do we choose ?
+
+I choose to go further with the default setting (nPC=10), but I could also explore the results with a higher value (20 or 30) to see the impact on the downstream results.
+
+## Cluster cells
+
+There are two main steps to cluster the cells:
+
+-   Make a Shared Nearest Neighbor graph:
+
+    -   identify the k-nearest neighbours (k-nn) of each cell (by default Seurat takes k=20 neighbours).
+    -   The distance between cells is calculated using the coordinates obtained with the PCA.
+
+-   Make clusters (community of cells) using Leiden or Louvain algorithm.
+
+    -   The number of clusters depends on the resolution parameter chosen: the higher the value of the parameter is, the more groups you will get.
+
+    ```{r}
+    # number of PC kept for the analysis
+    nPC = 10
+    # s-nn graph
+    sobj_filtrd <- FindNeighbors(sobj_filtrd, dims = 1:nPC) 
+    # make the clusters (here we try several resolutions)
+    sobj_filtrd <- FindClusters(sobj_filtrd, resolution = c(0.1, 0.2,0.5,1,2)) 
+    # the clusters are stored in  `metadata`:
+    head(sobj_filtrd@meta.data)
+
+    ```
+
+The various clusterings are stored in the last columns of the layer `metadata`.
+
+```{r}
+# check the number of cells per cluster
+table(sobj_filtrd[['RNA_snn_res.0.1' ]])
+table(sobj_filtrd[['RNA_snn_res.0.5' ]])
+```
+
+Usually the clustering results are presented using UMAP (dimension reduction) which visually separates the group more nicely than PCA.
+
+```{r}
+#create umap
+sobj_filtrd <- RunUMAP(sobj_filtrd, dims = 1:10)
+```
+
+Visualize clusters on UMAP
+
+```{r}
+Idents(sobj_filtrd) <- 'RNA_snn_res.0.5' # specify the clustering you want to see
+DimPlot(sobj_filtrd, reduction = "umap")
+
+```
+
+**Important** : can you interpret the distance between cluster on a UMAP ?
+
+UMAP is just a representation. The distance between clusters cannot be interpreted ! Also you can change the UMAP appearance by playing with the parameters :
+
+```{r}
+# create umap
+sobj_filtrd <- RunUMAP(sobj_filtrd, dims = 1:nPC, n.neighbors =20, min.dist =  0.8)
+DimPlot(sobj_filtrd,reduction = 'umap')
+```
+
+### Group exercice
+
+Try to play with the number of PCs, and the parameters affecting the clustering. How could you decide which set of parameters is the best ? Comment on the PC results. Could you extract any useful information ?
+
+## Check for biais
+
+Check if you can detect a biais in the clustering.
+
+```{r}
+# Metrics
+FeaturePlot(object = sobj_filtrd, reduction = 'umap', pt.size = .2, features = "percent_mt", cols = c("gold", "blue"), order = TRUE) 
+FeaturePlot(object = sobj_filtrd, reduction = 'umap', pt.size = .2, features = "nCount_RNA", cols = c("gold", "blue"), order = TRUE) 
+FeaturePlot(object = sobj_filtrd, reduction = 'umap', pt.size = .2, features = "nFeature_RNA", cols = c("gold", "blue"), order = TRUE) 
+```
+
+The cell cycle can have a strong effect on the transcriptome and the cluster formation. We could also check that our clustering was not too influence by it using Seurat method `CellCycleScoring` or the Scran package Cyclone.
+
+## Annotate your clusters
+
+Hurray, you succeed to clusters your cells !
+
+Now, your biological work starts. You need to annotate the clusters, and check if your results make sense. Here we are going to use some list of cell-type specific genes provided by the authors (manual annotation).
+
+```{r}
+marker_genes <- list(
+    CD8 = c('Cd8a', 'Gzmb', 'Gzma', 'Cd7') ,
+    CD4_naive = c('Ccr7', 'Ms4a4b', 'Cd27', 'Cd28'),
+    CD4_memory = c('S100a4', 'Cd44', 'Ccl9'),
+    B_cells = c('Ms4a1', 'Cd79a', 'Cd74'),
+    Enterocyte_distal = c('Enpep', 'Anpep', 'Ace2'),
+    Enterocyte_proximal = c('Apoa4', 'Dstn', 'Fabp2'),
+    Goblet = c('Muc2', 'Agr2', 'Spink4', 'Tff3'),
+    Stem_cells = c('Lgr5', 'Hck', 'Nrgn'),
+    Tuft_cells = c('Alox5ap','l1b', 'S100a9'))
+
+## keep only genes also found in the count matrix
+marker_genes <- lapply(marker_genes, function(vec) { 
+  intersect(vec, rownames(sobj_filtrd))
+})
+
+
+VlnPlot(sobj_filtrd, features = marker_genes$CD8)
+FeaturePlot(sobj_filtrd, features = marker_genes$CD8)
+```
+
+A dot plot is useful for assessing the expression of multiple genes simultaneously in populations of cells.
+
+```{r}
+DotPlot(sobj_filtrd, features = marker_genes) +
+  theme(axis.text.x=element_text(angle = 45, vjust=0.5, hjust = 1),
+        strip.text = element_text(angle = 45, hjust = 0.5))
+
+```
+
+The `AddModuleScore()` function calculates a score for each cell based on the expression of a list of genes. This score, automatically added to the metadata, can then be plotted on the UMAP.
+
+```{r}
+sobj_filtrd <- AddModuleScore(sobj_filtrd, features = marker_genes,
+                                pool = NULL,
+                                nbin = 5,
+                                seed = 1,
+                                ctrl = length(marker_genes),
+                                k = FALSE,
+                                name = "program")
+
+## score for each list of gene is named program1, program2...
+## rename the columns in metadata to get more interpretable names
+vec_rename <- paste0("program", seq(1:length(marker_genes)))
+names(vec_rename) <- names(marker_genes)
+
+sobj_filtrd@meta.data <- sobj_filtrd@meta.data %>% dplyr::rename(all_of(vec_rename))
+
+head(sobj_filtrd@meta.data)
+```
+
+```{r}
+for (f in names(marker_genes)){
+  print(VlnPlot(sobj_filtrd, features = f))
+  print(FeaturePlot(sobj_filtrd, features = f))
+}
+```
+
+Exercise: - Which resolution would you choose ? - Are the marker specific ?
+
+Modify the following code and try to identify the following populations : CD8, CD4_naive, CD4_memory, B_cells,Enterocyte_distal,Enterocyte_proximal,Goblet,Stem_cells,Tuft_cells
+
+```{r,eval=FALSE}
+head(x = sobj_filtrd@active.ident) 
+levels(sobj_filtrd@active.ident)
+
+# modify the code below and rename ALL the clusters
+# here I randomly say that clusters 0,1,2 are associated with CD8 and 3 with CD4_naive
+sobj_filtrd <- RenameIdents(
+  object = sobj_filtrd,
+  '0' = 'CD8',
+  '1' = 'B_cells',
+  '2' = 'CD4_naive',
+  '3'='enterocyte',
+  '4'='B_cells',
+  '5'='enterocyte',
+  '6'='CD4_memory',
+  '7'='Stem_or_Tuft',
+  '8'='CD8',
+  '9'='Goblet',
+  '10'='not_clear')
+head(x = sobj_filtrd@active.ident)
+```
+
+For some tissues, the different cell types have already been largely described and databases exist with lists of referenced marker genes or datasets. This is particularly true for human and mouse.
+
+Instead of manual annotation, these datasets (e.g. Panglao, celldex) can be used, along with published tools (e.g. CelliD, SingleR) to call the cell types in your data. This process is called automatic annotation.
+
+# Differential expression
+
+Differential expression will help you to validate your clusters. By default you can use Wilcoxon test, but if you have several replicates package such as DESeq2 are more appropriate.
+
+```{r}
+# 1 group versus the other
+# min.pct = 0.2 : statistical test is only performed on genes expressed in at least 20% of cells in either of the two populations
+result.DE <- FindAllMarkers(sobj_filtrd, min.pct = 0.2)
+head(result.DE, n = 5)
+
+
+head(result.DE)
+tail(result.DE)
+```
+
+Visualize the results
+
+```{r}
+top.DE<- head(result.DE,50)
+top.DE<- top.DE [ order(top.DE$pct.1),]
+DoHeatmap(subset(sobj_filtrd), slot = 'data', features = rownames(top.DE), size = 3)
+
+```
+
+#save
+
+```{r}
+# Save seurat object
+save(sobj_filtrd, file = paste0(sample.name,'_FILTERED_CLUSTERS.rda'))
+```
+
+# Session info
+
+```{r session, echo=FALSE, eval=T}
+sessionInfo()
+```
